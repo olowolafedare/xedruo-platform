@@ -195,6 +195,21 @@ async function verifyGoogleToken(token: string) {
       typeof p.exp !== "number" || p.exp <= now || typeof p.iat !== "number" || p.iat > now + 60) throw new Error("google_token_invalid");
   return p;
 }
+// ---- Native Android "Sign in with Google": server-issued, stateless, 5-minute nonce (HMAC-signed) ----
+function issueNativeNonce() {
+  const ts = Date.now().toString(36);
+  const rnd = randomToken(24);
+  const mac = createHmac("sha256", googleClientSecret).update("native-nonce:" + ts + "." + rnd).digest("base64url");
+  return ts + "." + rnd + "." + mac;
+}
+function validNativeNonce(nonce: string) {
+  const parts = nonce.split(".");
+  if (parts.length !== 3 || nonce.length > 200) return false;
+  const issuedAt = parseInt(parts[0], 36);
+  if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > 5 * 60 * 1000 || issuedAt > Date.now() + 60000) return false;
+  const mac = createHmac("sha256", googleClientSecret).update("native-nonce:" + parts[0] + "." + parts[1]).digest("base64url");
+  return safeEqual(mac, parts[2]);
+}
 async function parseBody(req: Request) {
   const raw = await req.text();
   if (raw.length > 12000) throw new Error("payload_too_large");
@@ -339,6 +354,57 @@ async function postHandler(req: Request, path: string) {
       prompt: "select_account",
     }).toString();
     return withCors(reply({ authorization_url: google.toString() }), verified.origin);
+  }
+
+  // Native Android "Sign in with Google". The app gets a Google ID token from Credential Manager (audience =
+  // GOOGLE_CLIENT_ID, i.e. the Web client) and exchanges it here for a normal Xedruo session. Existing accounts only.
+  if (path === "google/native-nonce") return withCors(reply({ nonce: issueNativeNonce() }), verified.origin);
+
+  if (path === "google/id-token") {
+    const idToken = String(body.idToken || "");
+    const nonce = String(body.nonce || "");
+    if (!idToken || idToken.length > 4096 || !validNativeNonce(nonce)) {
+      return withCors(fail("invalid_google_token", "Google sign-in expired or could not be verified. Please try again.", 400), verified.origin);
+    }
+    let claims: Record<string, unknown>;
+    try { claims = await verifyGoogleToken(idToken); }
+    catch { return withCors(fail("invalid_google_token", "Google sign-in could not be verified.", 401), verified.origin); }
+    if (typeof claims.sub !== "string" || claims.nonce !== nonce || typeof claims.email !== "string" || claims.email_verified !== true) {
+      return withCors(fail("invalid_google_token", "Google sign-in could not be verified.", 401), verified.origin);
+    }
+    const email = claims.email.toLowerCase();
+    const subKey = sha("gid:" + claims.sub);
+    const ipKey = sha("ip:" + (req.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim());
+    await pool.query("INSERT INTO xedruo_auth_rate_limits(bucket_key) VALUES($1),($2)", [subKey, ipKey]);
+    const lim = await pool.query<{ attempts: string }>(
+      "SELECT count(*)::text AS attempts FROM xedruo_auth_rate_limits WHERE bucket_key=ANY($1::char(64)[]) AND attempted_at>now()-interval '15 minutes' GROUP BY bucket_key",
+      [[subKey, ipKey]],
+    );
+    if (lim.rows.some((r) => Number(r.attempts) > 20)) {
+      return withCors(fail("too_many_attempts", "Too many sign-in attempts. Try again in 15 minutes.", 429), verified.origin);
+    }
+    const linked = await pool.query<{ user_id: string }>("SELECT user_id FROM xedruo_oauth_identities WHERE provider='google' AND provider_subject=$1", [claims.sub]);
+    let userId: string | null = linked.rows[0]?.user_id || null;
+    if (!userId) {
+      const byEmail = await pool.query<{ user_id: string }>("SELECT user_id FROM xedruo_oauth_identities WHERE provider='google' AND lower(email)=$1 AND email_verified=true LIMIT 1", [email]);
+      userId = byEmail.rows[0]?.user_id || null;
+    }
+    if (!userId) {
+      await audit("google_native_login_no_account", null, company.company_slug);
+      return withCors(fail("no_account", "No Xedruo account is linked to this Google account. Create your Xedruo account at xedruo.com first.", 404), verified.origin);
+    }
+    if (!(await accountActive(userId))) {
+      await audit("google_native_login_inactive", userId, company.company_slug);
+      return withCors(fail("account_inactive", "This Xedruo account is not active.", 403), verified.origin);
+    }
+    await pool.query(
+      "INSERT INTO xedruo_oauth_identities(user_id,provider,provider_subject,email,email_verified) VALUES($1,'google',$2,$3,true) ON CONFLICT(provider,provider_subject) DO UPDATE SET email=EXCLUDED.email,email_verified=true",
+      [userId, claims.sub, email],
+    );
+    await pool.query("DELETE FROM xedruo_auth_rate_limits WHERE bucket_key=$1", [subKey]);
+    const session = await issueSession(userId, company.company_slug, req);
+    await audit("google_native_login_succeeded", userId, company.company_slug);
+    return withCors(reply({ status: "authenticated", session }), verified.origin);
   }
 
   if (path === "google/complete") return withCors(await googleCallback(req, body, company), verified.origin);
